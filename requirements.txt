@@ -1,0 +1,1 @@
+flashrsi-lite @ git+https://github.com/RUC-NLPIR/FlashRSI.git@4ef9946ff7e7a1dcb70d42047107bc3426281f7d
