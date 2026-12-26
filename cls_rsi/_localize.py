@@ -20,7 +20,7 @@ from collections.abc import Mapping
 
 from . import _stages as stages
 
-_CHECK = re.compile(r"^(FAILED|ERROR)\s+(\S+)", re.M)
+_CHECK = re.compile(r"^(FAILED|ERROR)\s+(\S+)", re.MULTILINE)
 
 
 def _calls(item):
@@ -70,7 +70,7 @@ def _failed(result: str):
             return f"exit {code}: {tail}"
         if value.get("error"):
             return " ".join(str(value["error"]).split())[:160]
-    if re.match(r"\s*(error|traceback)\b", result, re.I):
+    if re.match(r"\s*(error|traceback)\b", result, re.IGNORECASE):
         return " ".join(result.split())[:160]
     return None
 

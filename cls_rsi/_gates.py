@@ -1,7 +1,7 @@
-"""Paired binary decisions for a single source benchmark."""
+"""CLS-RSI §§3.1–3.3, Eqs. (1), (2), (4) and (6), and Appendix A, Table 6."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from ._memory import loaded, tokens
 
@@ -25,7 +25,18 @@ class Flips:
 
     @property
     def within_noise(self):
+        # Eq. (6), z=1, rho=0.09. There is one source per run.
         return self.net >= -math.ceil(math.sqrt(0.09 * self.tasks))
+
+    def record(self):
+        """Eqs. (1)–(2). NFR uses all pairs, even when Wake credits only a subset."""
+        return dict(
+            **asdict(self),
+            net=self.net,
+            credited_net=self.gain,
+            accuracy_delta=self.net / self.tasks,
+            nfr=self.losses / self.tasks,
+        )
 
 
 def compare(before, after, touched=None):
@@ -37,6 +48,8 @@ def compare(before, after, touched=None):
         or len(before) != len(after)
     ):
         raise ValueError("A paired gate requires identical task IDs")
+    if any(score not in (0, 1) for run in (before, after) for score in run.per_task.values()):
+        raise ValueError("CLS-RSI requires binary task scores")
     prior = {t.task.task_id: t for t in before}
     wins = losses = credited_wins = credited_losses = 0
     for t in after:
@@ -53,6 +66,7 @@ def compare(before, after, touched=None):
 
 
 def passes(phase, flips, *, adding=False):
+    """Eq. (4) for Wake, Eq. (6) for Sleep, and §3.3's separate core gate."""
     if phase == "wake":
         return flips.gain >= 1
     if phase == "repair":

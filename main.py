@@ -15,6 +15,7 @@ from flashrsi.core import Snapshot
 
 from cls_rsi import CLSRSI
 
+# §4.1 and Table 1 give the routes. Appendix A, Table 7 gives source batch sizes.
 REVISION = "5976205472dde244a54652715aec9b3bcc721fc7"
 SOURCES = {"searchqa": 4, "hotpotqa": 4, "terminal_bench": 8}
 TRANSFER = {
@@ -39,6 +40,7 @@ COUNTS = {
 
 
 def final_snapshot(directory, source):
+    """§3.1, Eq. (3). Transfer uses the final H_S, never a test-selected checkpoint."""
     saved = yaml.safe_load((directory / "config.yaml").read_text())
     if (
         saved["algorithm"]["name"] != "cls_rsi"
@@ -75,58 +77,58 @@ def configuration(name, source_run=None, seed=42, check=False):
     elif source_run is not None:
         raise ValueError("--from-run is for frozen transfer only")
     profile = "terminal_bench_2_0" if name == "terminal_bench" else name
-    benchmark = dict(
-        name=name,
-        split="auto",
-        dataset=dict(source="RUC-NLPIR/FlashRSI", revision=REVISION, config=profile),
-    )
+    benchmark = {
+        "name": name,
+        "split": "auto",
+        "dataset": {"source": "RUC-NLPIR/FlashRSI", "revision": REVISION, "config": profile},
+    }
     if name == "deepsearchqa":
         benchmark.update(
-            retrieval=dict(
-                provider="serper",
-                api_key=secret("SERPER_API_KEY"),
-                reader=dict(provider="jina", api_key=secret("JINA_API_KEY")),
-            ),
-            judge=dict(
-                provider="google",
-                llm=dict(model_name="gemini-2.5-flash", api_key=secret("GEMINI_API_KEY")),
-            ),
+            retrieval={
+                "provider": "serper",
+                "api_key": secret("SERPER_API_KEY"),
+                "reader": {"provider": "jina", "api_key": secret("JINA_API_KEY")},
+            },
+            judge={
+                "provider": "google",
+                "llm": {"model_name": "gemini-2.5-flash", "api_key": secret("GEMINI_API_KEY")},
+            },
         )
     key = secret("DEEPSEEK_API_KEY")
     base = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
     long = name in {"terminal_bench", "swe_bench", "officeqa_pro", "deepsearchqa"}
-    agent = dict(
-        name="miniagent",
-        max_turns=100 if long else 10,
-        timeout=3600 if long else 600,
-        llm=dict(
-            model_name=os.getenv("TARGET_MODEL", "deepseek-flash"),
-            base_url=base,
-            api_key=key,
-            max_tokens=16384 if name == "searchqa" else 32768,
-            reasoning_effort="high",
-            llm_max_retries=1,
-        ),
-    )
-    cfg = dict(run=run, agent=agent, benchmark=benchmark)
+    agent = {
+        "name": "miniagent",
+        "max_turns": 100 if long else 10,
+        "timeout": 3600 if long else 600,
+        "llm": {
+            "model_name": os.getenv("TARGET_MODEL", "deepseek-flash"),
+            "base_url": base,
+            "api_key": key,
+            "max_tokens": 16384 if name == "searchqa" else 32768,
+            "reasoning_effort": "high",
+            "llm_max_retries": 1,
+        },
+    }
+    cfg = {"run": run, "agent": agent, "benchmark": benchmark}
     if name in SOURCES:
-        cfg["algorithm"] = dict(
-            name="cls_rsi",
-            seed=seed,
-            batch_size=SOURCES[name],
-            worker=dict(
-                type="llm",
-                timeout=600,
-                max_retries=1,
-                llm=dict(
-                    model_name=os.getenv("WORKER_MODEL", "deepseek-v4-pro"),
-                    base_url=base,
-                    api_key=key,
-                    max_tokens=32768,
-                    reasoning_effort="high",
-                ),
-            ),
-        )
+        cfg["algorithm"] = {
+            "name": "cls_rsi",
+            "seed": seed,
+            "batch_size": SOURCES[name],
+            "worker": {
+                "type": "llm",
+                "timeout": 600,
+                "max_retries": 1,
+                "llm": {
+                    "model_name": os.getenv("WORKER_MODEL", "deepseek-v4-pro"),
+                    "base_url": base,
+                    "api_key": key,
+                    "max_tokens": 32768,
+                    "reasoning_effort": "high",
+                },
+            },
+        }
     return load_config(overrides=cfg)
 
 
@@ -165,7 +167,7 @@ def main():
         parser.error(str(error))
     try:
         asyncio.run(execute(cfg, args.check))
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - redact provider errors at the CLI boundary
         parser.error(_redact(str(error), _secrets(cfg) + _secrets(os.environ)))
 
 

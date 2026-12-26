@@ -71,9 +71,14 @@ class Credit:
     helped: set = field(default_factory=set)
     harmed: set = field(default_factory=set)
 
-    def support(self, sources) -> int:
-        """Distinct solved tasks that did not motivate the edit."""
-        return sum(solved for key, solved in self.tasks.items() if key not in sources)
+    @property
+    def support(self) -> int:
+        """Table 6 counts distinct solved tasks, including the originating examples."""
+        return sum(self.tasks.values())
+
+    @property
+    def eligible(self) -> bool:
+        return self.support >= 3 and len(self.helped) >= len(self.harmed)
 
 
 def skill_path(root: str, name: str) -> str:

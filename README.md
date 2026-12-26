@@ -1,6 +1,6 @@
 # CLS-RSI
 
-**Complementary Learning Systems for Recursive Self-Improving Agents**
+**[Complementary Learning Systems for Recursive Self-Improving Agents](https://arxiv.org/abs/2612.35114v2)** · [Paper to code](#paper-to-code)
 
 This is a compact implementation of the paper's main experiment. A Worker edits MiniAgent's skills, instructions, tools and middleware. The model weights stay fixed. Each source run starts from the same MiniAgent and ends with one snapshot for source testing and frozen transfer.
 
@@ -63,15 +63,29 @@ python main.py deepsearchqa --from-run "$HP"
 python main.py swe_bench    --from-run "$TB"
 ```
 
-The CLI prints scores on a 0–100 scale. In `result.json`, read `test_metrics` on a 0–1 scale. Use `exact_match` for context QA, `reward` for Terminal-Bench, `resolved` for SWE-bench and `accuracy` for OfficeQA Pro and DeepSearchQA. For DeepSearchQA the upstream `test_score` is F1. The CLI selects whole-question accuracy for the paper comparison. Check web retrieval traces for answer-key exposure before interpreting live search results.
+The CLI prints scores on a 0–100 scale. In `result.json`, read `test_metrics` on a 0–1 scale. Use `exact_match` for context QA, `reward` for Terminal-Bench, `resolved` for SWE-bench and `accuracy` for OfficeQA Pro and DeepSearchQA. For DeepSearchQA the upstream `test_score` is F1. The CLI uses whole-question accuracy for comparison with Table 1. The paper calls this an official score without naming the field. To calculate the overall mean, give each of the nine benchmark scores equal weight. Check web retrieval traces for answer-key exposure before interpreting live search results.
 
-## Protocol and reproducibility
+## Paper to code
 
-- **Wake** compares candidates with stored outcomes on the same batch. A text edit needs at least one net win on tasks that loaded a changed skill before or after the edit. Code also needs an 8 percentage point improvement over text alone, or over the incumbent for a code-only proposal. A rejected code change can leave a valid text edit in place.
-- **Sleep** runs every three batches and at the last batch. It rechecks up to four new skills on up to eight training attempts each. The Worker can merge, prune or distill skills and propose one code module. The gate uses up to 30 dev and 16 window tasks. Additions need a net win or a tie with no higher token cost. Code must contribute a further net win over text.
-- **Final replay** uses up to 40 dev and 30 train tasks to audit, narrow and consolidate skills. Promotion requires three solved tasks beyond the examples that motivated the skill and at least as many helped as harmed. A new core may lose up to `ceil(sqrt(0.09 * n))` tasks only if token cost does not increase. Test outcomes never guide edits.
+Read [Algorithm 1 and Table 6](https://arxiv.org/pdf/2612.35114v2#page=19) alongside [`CLSRSI.evolve`](cls_rsi/__init__.py#L72). The references below follow arXiv v2. Each run has one source.
 
-This release reconstructs Algorithm 1. It uses the paper's stored Wake scores and percentage-point code threshold, which differ from the later v3.4 defaults. The seed (`--seed 42` by default) controls sampling. Model responses, live retrieval and task environments can vary. The repository contains no historical run artifacts or independently reproduced scores.
+| Paper | Implementation | What to check |
+| --- | --- | --- |
+| [Fig. 2, §3.1](https://arxiv.org/pdf/2612.35114v2#page=4) | [Split checks](cls_rsi/__init__.py#L60), [training history](cls_rsi/__init__.py#L109) | IDs are disjoint. Only train examples enter the Worker history. Dev scores gate edits. Test runs after evolution. |
+| [§3.1, Eqs. (1)–(2)](https://arxiv.org/pdf/2612.35114v2#page=5) | [`compare`](cls_rsi/_gates.py#L42), [`Flips.record`](cls_rsi/_gates.py#L31) | Pair binary scores by task ID. For N pairs, accuracy change is (wins − losses) / N and NFR is losses / N. |
+| [§3.2, Alg. 1 lines 2–4](https://arxiv.org/pdf/2612.35114v2#page=5) | [`_wake`](cls_rsi/__init__.py#L203), [Worker prompt](cls_rsi/_prompts.py#L23), [code checks](cls_rsi/_patch.py#L158) | Compare against stored batch outcomes on failures and sampled successes. A short prompt rule and a longer procedure both use an on-demand skill. Only consolidation writes always-on rules. |
+| §3.2, Eq. (4), lines 5–7 | [`_propose`](cls_rsi/__init__.py#L411), [`loaded`](cls_rsi/_memory.py#L202), [`code_passes`](cls_rsi/_gates.py#L83) | Text needs one net win on pairs that loaded a changed skill on either side. Code counts all pairs and needs another 8 percentage points over text alone or the incumbent. Text can survive a failed code gate. |
+| [§3.3, lines 8–10](https://arxiv.org/pdf/2612.35114v2#page=6) | [`_replicate`](cls_rsi/__init__.py#L238), [`_sleep`](cls_rsi/__init__.py#L261), [Worker prompt](cls_rsi/_prompts.py#L127) | Every third and last batch, remove up to four recent skills one at a time on up to eight recent loads each. A net loss of at least one supports retention. Otherwise propose pruning unless the Worker keeps or merges the skill. |
+| §3.3, Eq. (6), lines 11–15 | [`passes`](cls_rsi/_gates.py#L68), [token accounting](cls_rsi/_memory.py#L188) | Score on dev and the whole training window. Require nonnegative net gain. Adding a skill or code requires a win or a tie with no token increase. At most one code module can be added and it must beat text alone by at least one task net. |
+| §3.3, line 17 and Table 6 | [`_finish`](cls_rsi/__init__.py#L502), [eligibility](cls_rsi/_memory.py#L75), [`_consolidate`](cls_rsi/__init__.py#L541) | Audit removals and narrow skills implicated in regressions. Promotion needs three distinct solved training tasks that loaded the skill and at least as many helped as harmed. A core change may lose up to `ceil(sqrt(0.09 * N))` tasks only at equal or lower token cost. |
+| [§4.1, Table 1](https://arxiv.org/pdf/2612.35114v2#page=7), [Table 7](https://arxiv.org/pdf/2612.35114v2#page=20), line 18 | [Routes](main.py#L20), [`final_snapshot`](main.py#L42), [models](main.py#L64), [evaluation](main.py#L135) | Freeze the final snapshot for all transfers. Table 1 and §4.1 include DeepSearchQA, which Table 7 omits. |
+| [Fig. 7 and Appendix D.1](https://arxiv.org/pdf/2612.35114v2#page=21) | [Synthetic regression test](tests/test_main.py#L251) | Six batches of 8, 8, 8, 8, 8 and 4 tasks. Sleep runs after batches 3 and 6. The final window can replace skills before removal checks, repair and promotion. The test exercises these transitions with scripted outputs. |
+
+### Reproduction details
+
+- Eqs. (3), (5) and (7) describe the objective, selection bias and scope of a promoted rule. They introduce no additional acceptance tests. The NFR in a decision record covers that candidate's paired tasks. Figure 3b instead compares the initial and final harnesses on matched test questions.
+- The paper leaves replay sample sizes open. This implementation samples up to 30 dev tasks per window, then up to 40 dev and 30 train tasks for final replay. It requires three cited training examples for skills written during Sleep. This is separate from the three solved loads required for promotion in Table 6.
+- `--seed 42` controls sampling. Model versions, search results and container environments can change. The release reconstructs the main algorithm and does not include historical runs, the separate survey counted in Table 5, or ablation experiments.
 
 Inspect `config.yaml`, `trajectories/*-decision.json` and `snapshots/<snapshot_id>.json` inside each run directory. Keep run artifacts private because they can contain task text, model outputs and generated code.
 

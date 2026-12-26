@@ -25,8 +25,8 @@ REFLECT = (
 """
     + _HARNESS
     + """
-From the failed attempts below, write patches that would have prevented
-recurring mistakes. Each patch must be scoped:
+From the failed attempts below, propose a scoped prompt rule or a multi-step
+skill for each recurring mistake. Put either in "procedure". Each patch must be scoped:
 """
     + _SCOPE
     + """
@@ -153,11 +153,10 @@ Every change must be task-agnostic: key it on observable properties of the
 input or of the trajectory, never on entities, answers, task ids or names of
 benchmarks. State when each change does NOT apply.
 
-How your proposal is judged: it is run on held-out tasks you do not see, on tasks
-of this window, against the current
-harness on the same tasks. It is adopted only if no family gets worse beyond
-noise and it either solves more tasks or costs fewer tokens. Code is kept only
-if it solves more tasks than your text changes alone.
+The gate compares the proposal with the current harness on this window and on
+held-out tasks you do not see. No net loss is allowed. Adding a skill or code
+requires a net win or a tie with no increase in tokens. Code must also solve
+at least one extra task net relative to text changes alone.
 """
     + _SCOPE
     + """

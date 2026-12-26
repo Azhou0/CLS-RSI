@@ -3,8 +3,8 @@
 import json
 import random
 from collections import defaultdict
-from dataclasses import asdict
 from pathlib import Path
+from typing import ClassVar
 
 from flashrsi.core import Algorithm, Results
 
@@ -47,12 +47,15 @@ def _names(values):
 class CLSRSI(Algorithm):
     name = "cls_rsi"
     description = "Learn scoped skills during Wake and consolidate them during Sleep."
-    evolve_scope = observation_scope = {"skill", "prompt", "tool", "code", "config"}
-    _defaults = {"seed": 42, "batch_size": 4, "max_evidence_chars": 60000}
-    _ranges = {"seed": int, "batch_size": (int, 1)}
-    _limits = dict(
-        condition_chars=450, condition_words=50, procedure_chars=1500, procedure_words=166
-    )
+    evolve_scope = observation_scope = frozenset({"skill", "prompt", "tool", "code", "config"})
+    _defaults: ClassVar[dict] = {"seed": 42, "batch_size": 4, "max_evidence_chars": 60000}
+    _ranges: ClassVar[dict] = {"seed": int, "batch_size": (int, 1)}
+    _limits: ClassVar[dict] = {
+        "condition_chars": 450,
+        "condition_words": 50,
+        "procedure_chars": 1500,
+        "procedure_words": 166,
+    }
 
     def _check(self):
         self.core_path = self._instruction_path()
@@ -61,17 +64,20 @@ class CLSRSI(Algorithm):
         if not train or not dev:
             raise ValueError("CLS-RSI needs nonempty train and dev splits")
         self.ids = {t.task_id: f"train-{i}" for i, t in enumerate(train)}
-        if len({t.task_id for t in (*train, *dev)}) != len(train) + len(dev):
-            raise ValueError("Duplicate train/dev task ID")
+        # Use only test IDs here. Test scores are computed after evolution.
+        all_tasks = (*train, *dev, *self.benchmark.test)
+        if len({t.task_id for t in all_tasks}) != len(all_tasks):
+            raise ValueError("Task IDs must be unique across train, dev and test")
 
     async def evolve(self):
+        """Algorithm 1, lines 1–18. FlashRSI tests only the returned snapshot."""
         self.rng = random.Random(self.config.seed)
         self.latest = {}  # Last accepted attempts, never candidate-only results.
         self.credit = defaultdict(Credit)
         self.fresh = set()
         self.rejected = []
         self.notes = []
-        self.book = defaultdict(lambda: {"proposed": 0, "kept": 0, "gain": 0})
+        self.book = defaultdict(lambda: {"proposed": 0, "kept": 0})
         batch_size = self.config.batch_size
         train = self.benchmark.train
         window = []
@@ -100,20 +106,24 @@ class CLSRSI(Algorithm):
     def _skills(self):
         return read_patches(self._read_text(self.target.snapshot), "skills")
 
-    def _remember(self, results, edited=()):
+    def _remember(self, results, edited=(), *, before=None):
+        """§3.1. Only training attempts enter the Worker history and skill credit."""
         for name in edited:
             self.credit.pop(name, None)
         skills = self._skills()
         for t in results:
             key = t.task.task_id
-            previous = self.latest.pop(key, None)
+            if key not in self.ids:
+                continue
+            self.latest.pop(key, None)
             self.latest[key] = t
             for name in loaded(t, skills):
                 c = self.credit[name]
                 c.tasks[key] = bool(t.metrics[self.metric])
-                if previous is None:
+                # A repeat of an unchanged incumbent measures noise, not an edit.
+                if before is None:
                     continue
-                delta = t.metrics[self.metric] - previous.metrics[self.metric]
+                delta = t.metrics[self.metric] - before.per_task[key]
                 if delta > 0:
                     c.helped.add(key)
                     c.harmed.discard(key)
@@ -123,14 +133,14 @@ class CLSRSI(Algorithm):
 
     def _row(self, t):
         # All Worker examples pass through the train-only ID map.
-        row = dict(
-            task_id=self.ids[t.task.task_id],
-            question=_clip(t.task.question, 6000),
-            answer=_clip(t.output, 600),
-            reference=t.task.ground_truth,
-            score=t.metrics[self.metric],
-            loaded_patches=loaded(t, self._skills()),
-        )
+        row = {
+            "task_id": self.ids[t.task.task_id],
+            "question": _clip(t.task.question, 6000),
+            "answer": _clip(t.output, 600),
+            "reference": t.task.ground_truth,
+            "score": t.metrics[self.metric],
+            "loaded_patches": loaded(t, self._skills()),
+        }
         if not row["score"]:
             loc = _localize.localize(t)
             row.update(stage=loc["stage"], where=loc["where"])
@@ -145,6 +155,20 @@ class CLSRSI(Algorithm):
 
     def _examples(self, keys):
         return [self._row(self.latest[k]) for k in sorted(keys) if k in self.ids][:6]
+
+    def _attempts(self, batch):
+        """Bound long traces per example so the last tasks survive a full window."""
+        budget = self.config.max_evidence_chars // len(batch)
+        failed, solved = [], []
+        for t in batch:
+            row = self._row(t)
+            if len(_dump(row)) > budget:
+                row["question"] = _clip(row["question"], budget // 2)
+                row["answer"] = _clip(row["answer"], budget // 8)
+                if "steps" in row:
+                    row["steps"] = _clip(_dump(row["steps"]), budget // 4)
+            (solved if row["score"] else failed).append(row)
+        return _dump(failed), _dump(solved)
 
     def _decision(self, phase, **record):
         self._record(
@@ -177,12 +201,14 @@ class CLSRSI(Algorithm):
         )
 
     async def _wake(self, attempts):
+        """§3.2, Algorithm 1 lines 2–7. Pair new answers with the stored batch."""
         failed = [t for t in attempts if not t.metrics[self.metric]]
         if not failed:
             self._decision("wake", accepted=False, reason="no_failures")
             return
         solved = [t for t in attempts if t.metrics[self.metric]]
         counts = _stages.tally(_stages.diagnose(t) for t in failed)
+        failures, successes = self._attempts(attempts)
         prompt = _prompts.REFLECT.format(
             **self._limits,
             budget=3,
@@ -190,13 +216,13 @@ class CLSRSI(Algorithm):
             core=_dump(read_core(self._read_text(self.target.snapshot)[self.core_path])),
             patches=_dump(
                 [
-                    dict(name=p.name, condition=p.condition, procedure=p.procedure)
+                    {"name": p.name, "condition": p.condition, "procedure": p.procedure}
                     for p in self._skills().values()
                 ]
             ),
             rejected=_dump(self.rejected[-4:]),
-            failures=self._evidence(self._row(t) for t in failed),
-            successes=_dump([self._row(t) for t in solved]),
+            failures=failures,
+            successes=successes,
         )
         if self.book:
             prompt += "\nEDIT HISTORY\n" + _dump(self.book)
@@ -206,52 +232,50 @@ class CLSRSI(Algorithm):
         value = await self._ask("wake", self._with_code(prompt, hint))
         if value is None:
             return
-        # Paper Eq. (Wake) compares against the stored scores of this batch.
-        # The published batches (4 or 8) fit the failure and success caps.
-        probes = Results(failed[:8] + self._sample(solved, 8), metric=self.metric)
+        probes = Results(failed + self._sample(solved, 8), metric=self.metric)
         await self._propose("wake", value, probes, failed)
 
     async def _replicate(self):
-        """Repeat recent training attempts with one skill removed."""
+        """§3.3 Replication, Algorithm 1 line 9. Recheck the most recent loads."""
         checks = {}
         for name in [n for n in self._skills() if n in self.fresh][:4]:
-            keys = [k for k, t in self.latest.items() if k in self.ids and loaded(t, [name])]
-            keys = sorted(reversed(keys), key=lambda k: k not in self.credit[name].helped)[:8]
+            keys = [
+                k
+                for k in reversed(self.latest)
+                if k in self.credit[name].tasks and loaded(self.latest[k], [name])
+            ][:8]
             if not keys:
-                checks[name] = dict(status="too_few_loads", tasks=len(keys))
+                checks[name] = {"status": "not_replicated", "tasks": 0, "loss_on_removal": 0}
                 continue
             without, _ = self._build([], {name})
             baseline = Results([self.latest[k] for k in keys], metric=self.metric)
             results = await self._evaluate(without, [t.task for t in baseline], label="replication")
             cost = -compare(baseline, results).net
-            checks[name] = dict(
-                status="replicated" if cost >= 1 else "not_replicated",
-                tasks=len(keys),
-                loss_on_removal=cost,
-            )
+            checks[name] = {
+                "status": "replicated" if cost >= 1 else "not_replicated",
+                "tasks": len(keys),
+                "loss_on_removal": cost,
+            }
         return checks
 
     async def _sleep(self, window):
+        """§3.3, Algorithm 1 lines 8–15. Propose from the whole training window."""
         checks = await self._replicate()
-        dev = self._sample(self.benchmark.dev, 30)
-        tasks = dev + self._sample([t.task for t in window], 16)
-        baseline = await self._evaluate(self.target.snapshot, tasks, label="meta_base")
-        self._remember(baseline)
         failed = [t for t in window if not t.metrics[self.metric]]
-        solved = [t for t in window if t.metrics[self.metric]]
+        failures, successes = self._attempts(window)
         skills = []
         for name, p in self._skills().items():
             c = self.credit[name]
             skills.append(
-                dict(
-                    name=name,
-                    condition=p.condition,
-                    procedure=p.procedure,
-                    loaded=len(c.tasks),
-                    helped=len(c.helped),
-                    harmed=len(c.harmed),
-                    replication=checks.get(name),
-                )
+                {
+                    "name": name,
+                    "condition": p.condition,
+                    "procedure": p.procedure,
+                    "loaded": len(c.tasks),
+                    "helped": len(c.helped),
+                    "harmed": len(c.harmed),
+                    "replication": checks.get(name),
+                }
             )
         prompt = _prompts.META.format(
             **self._limits,
@@ -265,8 +289,8 @@ class CLSRSI(Algorithm):
             failed=len(failed),
             attempts=len(window),
             localization=_dump(_localize.tally(_localize.localize(t) for t in failed)),
-            failures=self._evidence(self._row(t) for t in failed[:12]),
-            successes=_dump([self._row(t) for t in self._sample(solved, 6)]),
+            failures=failures,
+            successes=successes,
         )
         value = await self._ask("sleep", self._with_code(prompt, _prompts.META_CODE))
         value = value or {}
@@ -278,7 +302,11 @@ class CLSRSI(Algorithm):
             prune -= _names(value.get("keep", []))
         except ProposalError:
             pass
-        self._record("replication_summary", dict(step=self.step, skills=checks))
+        self._record("replication_summary", {"step": self.step, "skills": checks})
+        # Development examples enter only the paired evaluation after the proposal.
+        tasks = self._sample(self.benchmark.dev, 30) + [t.task for t in window]
+        baseline = await self._evaluate(self.target.snapshot, tasks, label="meta_base")
+        self._remember(baseline)
         accepted = await self._propose("sleep", value, baseline, window, prune)
         if (
             prune
@@ -298,7 +326,7 @@ class CLSRSI(Algorithm):
         new = {p.name: p for p in upserts}
         idle = sorted(
             kept.keys() - new.keys(),
-            key=lambda k: (self.credit[k].support(kept[k].sources), kept[k].step, k),
+            key=lambda k: (self.credit[k].support, kept[k].step, k),
         )
         kept.update(new)
         while len(kept) > 24 or sum(len(p.condition) for p in kept.values()) > 4000:
@@ -369,21 +397,25 @@ class CLSRSI(Algorithm):
                     old.step if old else self.step,
                     tuple(sorted(sources)),
                 )
+                if old and (skill.condition, skill.procedure) == (old.condition, old.procedure):
+                    raise ProposalError("No change to the skill condition or procedure")
                 if phase == "sleep":
                     remove |= _names(edit.get("merges", [])) & known.keys()
                 new[name] = skill
             except ProposalError as error:
                 skipped.append(str(error))
         snapshot, touched = self._build(list(new.values()), remove - new.keys())
-        return snapshot, touched, bool(new), skipped
+        # Eq. (6) counts a new skill as an addition. A revision keeps its name.
+        return snapshot, touched, bool(new.keys() - known.keys()), skipped
 
     async def _propose(self, phase, value, baseline, examples, prune=()):
+        """Test text separately so only improvement beyond text is credited to code."""
         parent = self.target.snapshot
         try:
             text, touched, adding, skipped = self._text(phase, value, examples, prune)
         except ProposalError as error:
             self._decision(phase, accepted=False, reason=str(error))
-            return False
+            return None
         full = text
         code_diff = ""
         if phase in ("wake", "sleep"):
@@ -429,7 +461,7 @@ class CLSRSI(Algorithm):
         if text.files != parent.files:
             alone = await self._evaluate(text, tasks, label=label)
             flips = compare(baseline, alone, touched if phase == "wake" else None)
-            detail["text"] = asdict(flips)
+            detail["text"] = flips.record()
             if passes(phase, flips, adding=adding):
                 chosen, results = text, alone
         if has_code:
@@ -438,34 +470,37 @@ class CLSRSI(Algorithm):
             kept = passes(phase, all_flips, adding=True) and code_passes(phase, marginal)
             detail.update(
                 code_diff=code_diff,
-                joint=asdict(all_flips),
-                code_gate=dict(kept=kept, net_beyond_text=marginal.net),
+                joint=all_flips.record(),
+                code_gate={
+                    "kept": kept,
+                    "net_beyond_text": marginal.net,
+                    "gain_pp": 100 * marginal.net / marginal.tasks,
+                },
             )
-            self._note("code", kept, marginal.net)
+            self._note("code", kept)
             if kept:
                 chosen, results = full, joint
         accepted = chosen.id != parent.id
         if "text" in detail:
-            self._note("skill" if adding else "delete", accepted, flips.gain)
+            self._note("skill" if adding else "revise_or_remove", accepted)
         if accepted:
             self.target.update(chosen)
-            self._remember(results, touched)
+            self._remember(results, touched, before=baseline)
             if phase == "wake":
                 self.fresh.update(touched & self._skills().keys())
         elif phase == "wake" and "text" in detail:
-            self.rejected.append(dict(skills=sorted(touched), gain=flips.gain))
+            self.rejected.append({"skills": sorted(touched), "gain": flips.gain})
         self._decision(phase, accepted=accepted, **detail)
-        return accepted
+        return results if accepted else None
 
-    def _note(self, kind, kept, gain):
+    def _note(self, kind, kept):
         row = self.book[kind]
         row["proposed"] += 1
         if kept:
             row["kept"] += 1
-            row["gain"] += gain
 
     async def _finish(self):
-        """Final replay, removal audit, narrowing, then promotion into the core."""
+        """§3.3 Gated Consolidation, Algorithm 1 line 17. Audit, narrow, promote."""
         train = self._sample(self.benchmark.train, 30)
         tasks = self._sample(self.benchmark.dev, 40) + train
         baseline = await self._evaluate(self.target.snapshot, tasks, label="replay")
@@ -478,42 +513,43 @@ class CLSRSI(Algorithm):
             accepted = passes("audit", flips)
             if accepted:
                 self.target.update(candidate)
-                self._remember(after, touched)
+                self._remember(after, touched, before=baseline)
                 baseline = after
-            self._decision("audit", skill=name, accepted=accepted, **asdict(flips))
-        self.suspects = {
-            name
-            for name in self._skills()
-            if len(self.credit[name].harmed) > len(self.credit[name].helped)
-        }
+            self._decision("audit", skill=name, accepted=accepted, **flips.record())
+        self.suspects = {name for name in self._skills() if self.credit[name].harmed}
         if self.suspects:
             rows = [
-                dict(
-                    name=k,
-                    condition=p.condition,
-                    procedure=p.procedure,
-                    helped=self._examples(self.credit[k].helped),
-                    harmed=self._examples(self.credit[k].harmed),
-                )
+                {
+                    "name": k,
+                    "condition": p.condition,
+                    "procedure": p.procedure,
+                    "helped": self._examples(self.credit[k].helped),
+                    "harmed": self._examples(self.credit[k].harmed),
+                }
                 for k, p in self._skills().items()
                 if k in self.suspects
             ]
             reply = await self._ask(
                 "repair", _prompts.REPAIR.format(**self._limits, patches=self._evidence(rows))
             )
-            if reply and await self._propose("repair", reply, baseline, []):
-                baseline = Results([self.latest[t.task_id] for t in tasks], metric=self.metric)
+            if reply:
+                repaired = await self._propose("repair", reply, baseline, [])
+                if repaired:
+                    baseline = repaired
         await self._consolidate(baseline, train)
 
     async def _consolidate(self, baseline, train):
+        """Table 6 selects eligible skills. §3.3 gates the core and retirements together."""
         eligible = {}
         for name, p in self._skills().items():
             credit = self.credit[name]
-            support = credit.support(p.sources)
-            if support >= 3 and len(credit.helped) >= len(credit.harmed):
-                eligible[name] = dict(
-                    name=name, condition=p.condition, procedure=p.procedure, support=support
-                )
+            if credit.eligible:
+                eligible[name] = {
+                    "name": name,
+                    "condition": p.condition,
+                    "procedure": p.procedure,
+                    "support": credit.support,
+                }
         if not eligible:
             self._decision("consolidate", accepted=False, reason="none_eligible")
             return
@@ -556,5 +592,5 @@ class CLSRSI(Algorithm):
         accepted = passes("consolidate", flips)
         if accepted:
             self.target.update(candidate)
-            self._remember(after, touched)
-        self._decision("consolidate", accepted=accepted, lineage=lineage, **asdict(flips))
+            self._remember(after, touched, before=baseline)
+        self._decision("consolidate", accepted=accepted, lineage=lineage, **flips.record())
